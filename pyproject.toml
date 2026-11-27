@@ -1,0 +1,73 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "repwam"
+version = "0.1.0"
+description = "World Action Modeling with Representation Visual-Action Tokenizers"
+authors = [
+    { name = "RepWAM Authors" }
+]
+license = { file = "LICENSE.txt" }
+readme = "README.md"
+requires-python = ">=3.10,<4.0"
+dependencies = [
+    "torch==2.9.0",
+    "torchvision==0.24.0",
+    "torchaudio==2.9.0",
+    "diffusers==0.36.0",
+    "transformers==4.55.2",
+    "tokenizers>=0.21.4",
+    "accelerate",
+    "einops",
+    "easydict",
+    "tqdm",
+    "imageio[ffmpeg]",
+    "websockets",
+    "msgpack",
+    "opencv-python",
+    "matplotlib",
+    "ftfy",
+    "peft>=0.15",
+    "safetensors>=0.5",
+    "timm>=1.0",
+    "numpy>=1.26.4,<2",
+    "Pillow",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest",
+    "black",
+    "flake8",
+    "isort",
+    "mypy",
+    "huggingface-hub[cli]"
+]
+flash = [
+    "flash_attn",
+]
+train = [
+    "lerobot==0.3.3",
+    "scipy",
+    "wandb",
+]
+
+[project.urls]
+homepage = "https://wdrink.github.io/RepWAM/"
+documentation = "https://wdrink.github.io/RepWAM/"
+paper = "https://arxiv.org/abs/2606.13674"
+huggingface = "https://huggingface.co/papers/2606.13674"
+
+[tool.setuptools.packages.find]
+include = ["wan_va*"]
+
+[tool.black]
+line-length = 88
+
+[tool.isort]
+profile = "black"
+
+[tool.mypy]
+strict = true

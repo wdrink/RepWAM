@@ -1,0 +1,63 @@
+# Python
+__pycache__/
+*.py[cod]
+*.so
+*.egg-info/
+.pytest_cache/
+unit_test/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+build/
+dist/
+
+# Environments and local configuration
+.venv/
+venv/
+.env
+.env.*
+!.env.example
+
+# Editors and operating systems
+.idea/
+.vscode/
+.DS_Store
+._*
+*~
+*.swp
+*.swo
+
+# Checkpoints, datasets, and generated artifacts
+ckpts/
+checkpoints/
+demo_data/
+data/
+logs/
+outputs/
+outputs*/
+results/
+visualization/
+eval_result/
+wandb/
+*.log
+*.pth
+*.pt
+*.ckpt
+*.safetensors
+
+# Runtime files
+pids.txt
+error.json
+_remote_module_non_scriptable.py
+.cache/
+.sum/
+.sumi/
+
+# Large generated media and export archives
+*.mp4
+*.mov
+*.avi
+*.zip
+*.tar
+*.tar.gz
