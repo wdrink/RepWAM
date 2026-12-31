@@ -8,8 +8,7 @@ import torch.nn.functional as F
 from diffusers.configuration_utils import ConfigMixin, register_to_config
 from diffusers.utils import import_utils as _diffusers_import_utils
 
-# This module's migrated/tested path uses torch FlexAttention. Do not import
-# an optional xformers binary merely because it is present in the environment.
+# Use PyTorch FlexAttention without importing optional xformers binaries.
 _diffusers_import_utils._xformers_available = False
 from diffusers.models.attention import FeedForward
 try:
@@ -1085,7 +1084,7 @@ class RepWAMModelArgs:
                 )
         if self.attn_mode != "flex":
             raise ValueError(
-                "Migrated RepWAM models support only attn_mode='flex'; "
+                "RepWAM models support only attn_mode='flex'; "
                 f"got {self.attn_mode!r}"
             )
 
@@ -1145,19 +1144,7 @@ class FlashAttentionVarlen(torch.nn.Module):
     flex_df_mask: ClassVar[BlockMask] = None
     flex_tf_mask: ClassVar[BlockMask] = None
     flex_cross_mask: ClassVar[BlockMask] = None
-    # issues.md #11+#12: these are PROCESS-WIDE GLOBAL state. Every model
-    # forward overwrites them, and attention reads whatever is set at
-    # forward time. This is only safe when exactly one model forward is
-    # active in the process at any moment. Risks:
-    #   - Multiple websocket clients interleaving requests in sync server.
-    #   - Async flash paths that do NOT call build_flex_infer_self_mask()
-    #     before attention will use a stale mask from a prior call (issue #11).
-    #   - Any future intra-process parallel inference will corrupt masks
-    #     between mask construction and attention execution.
-    # Recommended fix: move these to per-instance state + assert the mask is
-    # freshly built for the current call. Not done in this pass — caller
-    # must ensure single-threaded inference and build_flex_infer_self_mask
-    # is called before every attention forward.
+    # Global masks require serialized forwards. Inference passes explicit masks.
 
     magi_q_ranges: ClassVar = None
     magi_k_ranges: ClassVar = None
@@ -1781,9 +1768,7 @@ def build_attn_op(
     attn_type: str = "self-attention",
 ):
     if attn_mode in {"flex", "flashattn_varlen"}:
-        # ``flashattn_varlen`` was the historical name, but this class has
-        # always dispatched to torch FlexAttention when a causal block mask
-        # is present. New configs use the accurate ``flex`` spelling.
+        # Both names use FlexAttention for causal block masks.
         return FlashAttentionVarlen(attn_type)
     elif attn_mode == 'torch':
         return repwam_custom_sdpa
@@ -3020,25 +3005,7 @@ def repeat_tensors(tensor, block_len, repeat_num, dim=0):
 
 
 def _assert_attn_cache_len(model, cache_name, update_cache, full_type_ids, current_type_ids, where):
-    """Issues.md #1+#6+#13: pre-flex-attn KV-cache vs metadata invariant.
-
-    Catches the silent corruption that surfaces as
-        "block_mask was created for (1,1,K,K) but got q_len=K and kv_len=K'"
-    deep inside flex_attention. Checked against the first attention block's
-    cache for `cache_name` — all blocks share the same length, so one check
-    is sufficient.
-
-    Padding ALWAYS adds 128 tokens (`padded_length = 128 - total_length % 128`,
-    asserted > 0 above), so the cached chunk length includes padding. For
-    `update_cache=3` the cache is trim-then-replaced with the same per-call
-    chunk length, so cache length stays constant across the call. For
-    `update_cache in (0, 1)` the cache is read-then-(optionally)appended;
-    the assembled attention key is `cache_len + current_padded_len`.
-
-    After-cat invariant:
-        update_cache == 3 : cache_len == len(full_type_ids)
-        update_cache != 3 : cache_len == len(full_type_ids) - len(current_type_ids)
-    """
+    """Check padded KV length before attention. Mode 3 replaces the current chunk."""
     blocks = getattr(model, "blocks", None)
     if not blocks:
         return
@@ -3059,13 +3026,13 @@ def _assert_attn_cache_len(model, cache_name, update_cache, full_type_ids, curre
         expected = full_len - cur_len
     if cache_len != expected:
         raise ValueError(
-            f"[{where}] KV-cache/metadata mismatch (issues.md #1/#6): "
+            f"[{where}] KV-cache/metadata mismatch: "
             f"cache['{cache_name}'].k has {cache_len} tokens but "
             f"full_type_ids={full_len}, current_padded={cur_len}, "
             f"update_cache={update_cache} → expected cache_len={expected}. "
             f"This will crash flex_attn with a block_mask shape error. "
             f"Likely caused by inconsistent CFG doubling, missing "
-            f"compute_kv_cache, or stale self.full_*_last (issues.md #2/#3/#7)."
+            f"compute_kv_cache, or stale self.full_*_last."
         )
 
 
@@ -3631,7 +3598,6 @@ class RepWAMTransformer3DModel(ModelMixin, ConfigMixin, PeftAdapterMixin, FromOr
         )
 
     def load_pretrained_weight(self):
-        # note this is only for debug
         import os
         from safetensors.torch import load_file
         def load_multi_safetensors(paths):
@@ -3832,7 +3798,6 @@ class RepWAMTransformer3DModel(ModelMixin, ConfigMixin, PeftAdapterMixin, FromOr
         full_seq_ids = torch.cat([history_seq_ids, current_seq_ids])
         full_frame_ids = torch.cat([history_frame_ids, current_frame_ids])
 
-        # issues.md #1+#6+#13: KV-cache vs metadata invariant. See helper.
         _assert_attn_cache_len(self, cache_name, update_cache, full_type_ids, type_ids, "forward_unified")
 
         self_mask = build_flex_infer_self_mask(
@@ -4003,7 +3968,6 @@ class RepWAMTransformer3DModel(ModelMixin, ConfigMixin, PeftAdapterMixin, FromOr
             full_type_ids = torch.cat([full_type_ids, type_ids])
         full_seq_ids = torch.cat([history_seq_ids, current_seq_ids])
         full_frame_ids = torch.cat([history_frame_ids, current_frame_ids])
-        # issues.md #1+#6+#13: KV-cache vs metadata invariant. See helper.
         _assert_attn_cache_len(self, cache_name, update_cache, full_type_ids, type_ids, "forward_action_only")
         self_mask = build_flex_infer_self_mask(
             type_ids,

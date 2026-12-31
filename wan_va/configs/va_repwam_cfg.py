@@ -35,9 +35,7 @@ def _repwam_config(name, model_flavor):
     cfg.attn_moe = False
     cfg.attn_mode = "flex"
 
-    # Match the released RoboTwin2.0 inference-server profiles.  The generic
-    # RobotWin defaults target the original WAN runtime and are not the
-    # RepWAM post-train sampling/cache settings.
+    # RoboTwin 2.0 sampling and cache settings.
     cfg.attn_window = 100
     cfg.frame_chunk_size = 2 if model_flavor == "repwam_1_3b" else 4
     cfg.guidance_scale = 1.0

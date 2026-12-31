@@ -1,14 +1,10 @@
 # Copyright 2024-2025 The Robbyant Team Authors. All rights reserved.
-"""Target-style RepWAM training/inference runtime.
-
-This runtime deliberately uses the non-cached joint MoT forward.  It is the
-small, deterministic integration surface shared by unit tests, offline
-inference and services; callers can add transport without depending on the
-TorchTitan release package.
-"""
+"""RepWAM inference with causal video and action caches."""
 
 from __future__ import annotations
 
+import math
+from pathlib import Path
 from typing import Mapping
 
 import numpy as np
@@ -110,6 +106,12 @@ class RepWAMRuntime:
             self.transformer.clean_cache()
         elif hasattr(self.transformer, "clear_cache"):
             self.transformer.clear_cache("pos")
+            if getattr(self, "negative_prompt_embeds", None) is not None:
+                self.transformer.clear_cache("neg")
+        self.prompt_embeds = None
+        self.negative_prompt_embeds = None
+        self.video_guidance_scale = getattr(self.config, "guidance_scale", 1.0)
+        self.action_guidance_scale = getattr(self.config, "action_guidance_scale", 1.0)
         self.condition_latents = None
         self.latents = None
         self.actions = None
@@ -188,11 +190,7 @@ class RepWAMRuntime:
             latents.append((latent - mean) / std)
 
         if self.config.env_type == "robotwin_tshape":
-            # Match the RobotWin post-training layout exactly: the two
-            # half-resolution wrist latents are placed side-by-side above the
-            # full-resolution head-camera latent.  Concatenating three
-            # full-resolution cameras along width doubles the trained token
-            # count and makes the released policy actions effectively random.
+            # Place the two half-resolution wrist views above the head view.
             wrist_latent = torch.cat(latents[1:], dim=-1)
             return torch.cat([wrist_latent, latents[0]], dim=-2)
 
@@ -258,15 +256,50 @@ class RepWAMRuntime:
     def predict_flow(self, **kwargs):
         return self.transformer(self._joint_input(**kwargs), return_dict=False)
 
+    def _set_guidance(self, request):
+        video = float(request.get("video_guidance_scale", self.video_guidance_scale))
+        action = float(request.get("action_guidance_scale", self.action_guidance_scale))
+        if not all(math.isfinite(x) and x >= 0 for x in (video, action)):
+            raise ValueError("Guidance scales must be finite and non-negative")
+        if self.chunk_idx and self.negative_prompt_embeds is None and (video, action) != (1, 1):
+            raise ValueError("Enable guidance on reset or before the first chunk")
+        self.video_guidance_scale, self.action_guidance_scale = video, action
+
+    def _empty_prompt(self, text_emb):
+        path = getattr(self.config, "empty_text_emb_path", None)
+        if path and Path(path).is_file():
+            empty = torch.load(path, map_location="cpu", weights_only=True)
+            if empty.ndim == 2:
+                empty = empty.unsqueeze(0)
+        else:
+            empty = self.encode_prompt("")
+        if empty.shape != text_emb.shape:
+            raise ValueError(f"Empty prompt shape {empty.shape} differs from {text_emb.shape}")
+        return empty.to(text_emb)
+
+    def _guided_forward(self, inputs, *, scale=1.0, clean_window_cache=False, **kwargs):
+        kwargs.update(return_dict=False, causal_infer=True)
+        # Keep both caches in sync even when only one modality uses guidance.
+        if scale != 1.0 or (self.negative_prompt_embeds is not None and kwargs["update_cache"]):
+            uncond, *_ = self.transformer(
+                {**inputs, "text_emb": self.negative_prompt_embeds},
+                cache_name="neg", **kwargs,
+            )
+        # Window eviction trims all named caches, once both have been updated.
+        pred, types, seq, frames = self.transformer(
+            inputs, cache_name="pos", clean_window_cache=clean_window_cache, **kwargs,
+        )
+        if scale != 1.0:
+            pred = uncond + scale * (pred - uncond)
+        return pred, types, seq, frames
+
     @torch.no_grad()
     def sample_chunk(self, condition_latents, text_emb, num_steps=None):
-        """Sample one causal RobotWin chunk exactly like the release server.
-
-        Video and action denoising are intentionally sequential.  The
-        released RobotWin checkpoint was not evaluated with the training-time
-        joint MoT loop: video uses 25 denoise steps plus a zero-timestep cache
-        commit, while action uses its own 10-step schedule against that cache.
-        """
+        """Denoise video, commit its cache, then denoise actions."""
+        if self.negative_prompt_embeds is None and (
+            self.video_guidance_scale != 1.0 or self.action_guidance_scale != 1.0
+        ):
+            self.negative_prompt_embeds = self._empty_prompt(text_emb)
         frames = self.config.frame_chunk_size
         latent_height, latent_width = condition_latents.shape[-2:]
         latents = torch.randn(
@@ -344,13 +377,11 @@ class RepWAMRuntime:
                 2 * self.chunk_idx,
                 text_emb,
             )
-            video_pred, type_ids, seq_ids, frame_ids = self.transformer(
+            video_pred, type_ids, seq_ids, frame_ids = self._guided_forward(
                 input_dict,
-                return_dict=False,
-                causal_infer=True,
+                scale=1.0 if last_step else self.video_guidance_scale,
                 full_type_ids=self.full_type_ids,
                 update_cache=int(last_step),
-                cache_name="pos",
                 mode="forward_latent_only",
             )
             video_pred = data_seq_to_patch(
@@ -408,13 +439,11 @@ class RepWAMRuntime:
                 2 * self.chunk_idx + 1,
                 text_emb,
             )
-            action_pred, _, _, _ = self.transformer(
+            action_pred, _, _, _ = self._guided_forward(
                 input_dict,
-                return_dict=False,
-                causal_infer=True,
+                scale=self.action_guidance_scale,
                 full_type_ids=self.full_type_ids,
                 update_cache=0,
-                cache_name="pos",
                 mode="forward_action_only",
             )
             action_pred = rearrange(
@@ -510,13 +539,10 @@ class RepWAMRuntime:
             2 * self.chunk_idx,
             text_emb,
         )
-        _, type_ids, seq_ids, frame_ids = self.transformer(
+        _, type_ids, seq_ids, frame_ids = self._guided_forward(
             input_dict,
-            return_dict=False,
-            causal_infer=True,
             full_type_ids=self.full_type_ids_last,
             update_cache=3,
-            cache_name="pos",
             mode="forward_latent_only",
         )
         self.full_type_ids = type_ids
@@ -531,13 +557,10 @@ class RepWAMRuntime:
             2 * self.chunk_idx + 1,
             text_emb,
         )
-        _, type_ids, seq_ids, frame_ids = self.transformer(
+        _, type_ids, seq_ids, frame_ids = self._guided_forward(
             input_dict,
-            return_dict=False,
-            causal_infer=True,
             full_type_ids=self.full_type_ids,
             update_cache=1,
-            cache_name="pos",
             mode="forward_action_only",
             clean_window_cache=True,
         )
@@ -559,6 +582,7 @@ class RepWAMRuntime:
         """Websocket-policy compatible inference entrypoint."""
         if request.get("reset", False):
             self.reset()
+            self._set_guidance(request)
             prompt = request.get("prompt")
             self.prompt_embeds = self.encode_prompt(prompt) if prompt else None
             return {}
@@ -576,6 +600,7 @@ class RepWAMRuntime:
         if self._state != "READY_FOR_ACTION":
             raise ValueError("apply the pending correction before the next action")
 
+        self._set_guidance(request)
         observations = request.get("obs")
         if self.condition_latents is None and observations is not None:
             history = observations if isinstance(observations, list) else [observations]

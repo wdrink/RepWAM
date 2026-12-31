@@ -1,18 +1,10 @@
 #!/bin/bash
-export LD_LIBRARY_PATH=/usr/lib64:/usr/lib:$LD_LIBRARY_PATH
 
-
-save_root=${1:-'./results'}
-
-# General parameters
-policy_name=ACT
-task_config=${TASK_CONFIG:-demo_clean}
-train_config_name=0
-model_name=0
+client="$(dirname "${BASH_SOURCE[0]}")/launch_client.sh"
+save_root=${1:-./results}
 seed=${3:-0}
 test_num=${4:-${TEST_NUM:-100}}
 start_port=${START_PORT:-29556}
-host=${HOST:-127.0.0.1}
 num_gpus=8
 
 task_list_id=${2:-0}
@@ -24,7 +16,7 @@ task_groups=(
   "pick_diverse_bottles open_microwave beat_block_hammer press_stapler click_bell move_playingcard_away open_laptop move_can_pot"
   "stack_bowls_two place_a2b_right stamp_seal place_object_basket handover_mic place_bread_skillet stack_blocks_two place_cans_plasticbox"
   "click_alarmclock blocks_ranking_size place_phone_stand place_can_basket place_object_scale place_a2b_left grab_roller place_dual_shoes"
-  "place_empty_cup blocks_ranking_rgb place_empty_cup blocks_ranking_rgb place_empty_cup blocks_ranking_rgb place_empty_cup blocks_ranking_rgb"
+  "place_empty_cup blocks_ranking_rgb"
 )
 
 if (( task_list_id < 0 || task_list_id >= ${#task_groups[@]} )); then
@@ -37,43 +29,26 @@ read -r -a task_names <<< "${task_groups[$task_list_id]}"
 echo "task_list_id=$task_list_id"
 printf 'task_names (%d): %s\n' "${#task_names[@]}" "${task_names[*]}"
 
-log_dir="./logs"
-mkdir -p "$log_dir"
+mkdir -p ./logs || exit 1
+log_dir=$(mktemp -d ./logs/client-XXXXXXXXXX) || exit 1
+export RUN_ID=${RUN_ID:-${log_dir##*/}}
+echo "RUN_ID=$RUN_ID"
 
 echo -e "\033[32mLaunching ${#task_names[@]} tasks. GPUs assigned by mod ${num_gpus}, ports starting from ${start_port} incrementing.\033[0m"
 
-pid_file="pids.txt"
-> "$pid_file"
-
-batch_time=$(date +%Y%m%d_%H%M%S)
+pid_file="$log_dir/pids.txt"
 
 for i in "${!task_names[@]}"; do
     task_name="${task_names[$i]}"
     gpu_id=$(( i % num_gpus ))
     port=$(( start_port + i ))
 
-    export CUDA_VISIBLE_DEVICES=${gpu_id}
-
-    log_file="${log_dir}/${task_name}_${batch_time}.log"
+    log_file="${log_dir}/${task_name}.log"
 
     echo -e "\033[33m[Task $i] Task: ${task_name}, GPU: ${gpu_id}, PORT: ${port}, Log: ${log_file}\033[0m"
 
-    PYTHONWARNINGS=ignore::UserWarning \
-    XLA_PYTHON_CLIENT_MEM_FRACTION=0.9 python -m evaluation.robotwin.eval_polict_client_openpi --config policy/$policy_name/deploy_policy.yml \
-        --overrides \
-        --host ${host} \
-        --task_name ${task_name} \
-        --task_config ${task_config} \
-        --train_config_name ${train_config_name} \
-        --model_name ${model_name} \
-        --ckpt_setting ${model_name} \
-        --seed ${seed} \
-        --policy_name ${policy_name} \
-        --save_root ${save_root} \
-        --video_guidance_scale 5 \
-        --action_guidance_scale 1 \
-        --test_num ${test_num} \
-        --port ${port} > "$log_file" 2>&1 &
+    CUDA_VISIBLE_DEVICES="$gpu_id" PORT="$port" TEST_NUM="$test_num" \
+        bash "$client" "$save_root" "$task_name" "$seed" > "$log_file" 2>&1 &
 
     pid=$!
     echo "${pid}" | tee -a "$pid_file"

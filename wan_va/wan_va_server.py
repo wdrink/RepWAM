@@ -699,7 +699,9 @@ def run(args):
         model.generate()
     elif config.infer_mode == 'server':
         logger.info(f"******************************USE Server mode******************************")
-        run_async_server_mode(model, local_rank, config.host, port)
+        run_async_server_mode(
+            model, local_rank, config.host, port, metadata={"model_id": args.config_name}
+        )
     else:
         raise ValueError(f"Unknown infer mode: {config.infer_mode}")
 

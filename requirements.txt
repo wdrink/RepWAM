@@ -21,6 +21,7 @@ peft
 Pillow
 
 # Post-training
-lerobot==0.3.3
+lerobot==0.3.2
+torchcodec>=0.8,<0.10; sys_platform == 'linux' and platform_machine == 'x86_64'
 scipy
 wandb

@@ -12,7 +12,6 @@ from torch.utils.data import DataLoader, DistributedSampler
 from tqdm import tqdm
 from torch.distributed.checkpoint.state_dict import (
     get_model_state_dict,
-    get_optimizer_state_dict,
     set_optimizer_state_dict,
     StateDictOptions,
 )
@@ -64,11 +63,9 @@ class Trainer:
             self.wandb.init(
                 entity=os.environ["WANDB_TEAM_NAME"],
                 project=os.getenv("WANDB_PROJECT", "va_robotwin"),
-                # dir=log_dir,
                 config=config,
                 mode="online",
-                name='test_lln'
-                # name=os.path.basename(os.path.normpath(job_config.job.dump_folder))
+                name=os.getenv("WANDB_NAME") or None,
             )
             logger.info("WandB logging enabled")
         self.step = 0
@@ -86,7 +83,7 @@ class Trainer:
         if hasattr(config, 'resume_from') and config.resume_from:
             transformer_path = os.path.join(config.resume_from, 'transformer')
             if config.rank == 0:
-                logger.info(f"Resuming from checkpoint: {transformer_path}")
+                logger.info(f"Initializing weights from {transformer_path} with a fresh optimizer and step 0")
         else:
             if getattr(config, 'model_flavor', '').startswith('repwam_'):
                 transformer_path = config.transformer_path
@@ -168,8 +165,6 @@ class Trainer:
 
         self.gradient_accumulation_steps = getattr(config, 'gradient_accumulation_steps', 1)
         self.train_loader_iter = None
-        # if hasattr(config, 'resume_from') and config.resume_from:
-        #     self._load_training_state(config.resume_from)
 
     def _get_next_batch(self):
         """Get next batch from iterator, reset if epoch is finished."""
@@ -279,7 +274,7 @@ class Trainer:
         return input_dict
 
     def _to_repwam_train_input(self, input_dict):
-        """Convert the legacy LingBot-VA batch to RepWAM's MoT contract."""
+        """Prepare the video and action inputs for RepWAM."""
         latent = input_dict['latent_dict']
         action = input_dict['action_dict']
         assert latent['noisy_latents'].shape[0] == 1, (
@@ -403,10 +398,6 @@ class Trainer:
                 options=StateDictOptions(full_state_dict=True, cpu_offload=True),
             )
             state_dict_bf16 = {k: v.to(torch.bfloat16) for k, v in state_dict.items()}
-            # optim_state = get_optimizer_state_dict(
-            #         self.transformer, self.optimizer,
-            #         options=StateDictOptions(full_state_dict=True, cpu_offload=True),
-            #     )
 
             # Only rank 0 saves the checkpoint
             if self.config.rank == 0:
@@ -430,15 +421,6 @@ class Trainer:
                 config_dict.pop('_name_or_path', None)
                 with open(config_file, 'w') as f:
                     json.dump(config_dict, f, indent=2)
-
-                # # Save optimizer state and training metadata in PyTorch format
-                # training_state_path = checkpoint_dir / "training_state.pt"
-                # logger.info(f"Saving training state to {training_state_path}")
-                # torch.save({
-                #     'step': self.step,
-                #     'optimizer_state_dict': optim_state,
-                #     'config': vars(self.config),
-                # }, training_state_path)
 
                 logger.info(f"Checkpoint saved successfully at step {self.step}")
 

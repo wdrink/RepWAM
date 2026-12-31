@@ -1,10 +1,8 @@
 # Copyright 2024-2025 The Robbyant Team Authors. All rights reserved.
 from lerobot.datasets.lerobot_dataset import LeRobotDataset, LeRobotDatasetMetadata
-from lerobot.datasets.utils import get_episode_data_index
-from lerobot.datasets.compute_stats import aggregate_stats, compute_episode_stats
+from lerobot.datasets.utils import get_episode_data_index, get_safe_version
 import numpy as np
 from pathlib import Path
-from collections.abc import Callable
 import os
 from tqdm import tqdm
 from multiprocessing import Pool
@@ -112,7 +110,9 @@ class LatentLeRobotDataset(LeRobotDataset):
         config=None,
     ):
         self.repo_id = repo_id
-        self.root = HF_LEROBOT_HOME / repo_id
+        path = Path(repo_id).expanduser()
+        local = path.is_absolute() or path.is_dir()
+        self.root = path.resolve() if local else HF_LEROBOT_HOME / repo_id
         self.image_transforms = None
         self.delta_timestamps = None
         self.episodes = None
@@ -124,24 +124,25 @@ class LatentLeRobotDataset(LeRobotDataset):
         self.episodes_since_last_encoding = 0
         self.image_writer = None
         self.episode_buffer = None
-        self.root.mkdir(exist_ok=True, parents=True)
+        if local and not (self.root / "meta/info.json").is_file():
+            raise FileNotFoundError(self.root / "meta/info.json")
         self.meta = LeRobotDatasetMetadata(
             self.repo_id, self.root, self.revision, force_cache_sync=False
         )
-        if self.episodes is not None and self.meta._version >= packaging.version.parse("v2.1"):
-            episodes_stats = [self.meta.episodes_stats[ep_idx] for ep_idx in self.episodes]
-            self.stats = aggregate_stats(episodes_stats)
-
-        try:
-            assert all((self.root / fpath).is_file() for fpath in self.get_episodes_file_paths())
-            self.hf_dataset = self.load_hf_dataset()
-        except (AssertionError, FileNotFoundError, NotADirectoryError):
+        # Precomputed latents replace videos. Only the action data is required.
+        for episode in self.meta.episodes:
+            data_file = self.root / self.meta.get_data_file_path(episode)
+            if data_file.is_file():
+                continue
+            if local:
+                raise FileNotFoundError(data_file)
             self.revision = get_safe_version(self.repo_id, self.revision)
-            self.download_episodes(download_videos)
-            self.hf_dataset = self.load_hf_dataset()
+            self.download_episodes(download_videos=False)
+            break
+        self.hf_dataset = self.load_hf_dataset()
         self.episode_data_index = get_episode_data_index(self.meta.episodes, self.episodes)
 
-        self.latent_path = Path(repo_id) / 'latents'
+        self.latent_path = self.root / 'latents'
         self.empty_emb = torch.load(config.empty_emb_path, weights_only=False)
         self.config = config
         self.cfg_prob = config.cfg_prob

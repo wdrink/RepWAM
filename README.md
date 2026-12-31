@@ -104,6 +104,8 @@ HOST=127.0.0.1 PORT=29056 TEST_NUM=100 \
   bash evaluation/robotwin/launch_client.sh results adjust_bottle
 ```
 
+Set `VIDEO_GUIDANCE_SCALE` and `ACTION_GUIDANCE_SCALE` on the client to override the RepWAM server defaults (both 1.0) for an episode.
+
 Launch eight independent model servers and one eight-task client group:
 
 ```bash
@@ -115,6 +117,10 @@ HOST=127.0.0.1 START_PORT=29556 TEST_NUM=100 \
 ```
 
 For the multi-GPU client, positional arguments are `save_root`, `task_group_id` (`0`-`6`), optional `seed`, and optional `test_num`. Set `TASK_CONFIG` when evaluating a RoboTwin configuration other than `demo_clean`. Server and client ports must match.
+
+Each launch gets a unique run ID. To evaluate all 50 tasks together, `export RUN_ID=trial01` and run groups 0–6 sequentially. Repeated tasks in the same run cannot overwrite results.
+
+Results go to `<save_root>/<server_config>/<checkpoint_id>/<task_config>/<run_id>/stseed-<start_seed>/`. Pass its `visualization` folder to `calc_stat.py`. Set `CHECKPOINT_ID` for custom weights or older servers.
 
 ### Finetuning
 
@@ -138,6 +144,7 @@ export WANDB_API_KEY=...
 export WANDB_BASE_URL=...
 export WANDB_TEAM_NAME=...
 export WANDB_PROJECT=repwam  # optional
+export WANDB_NAME=trial01    # optional
 ```
 
 ## Method
@@ -165,12 +172,7 @@ RepWAM trains a causal diffusion transformer over chunks of visual-action tokens
 On the three Franka dual-arm tasks, RepWAM achieves the highest success rate.
 
 <p align="center">
-  <img src="assets/real_world_success.png" width="84%" alt="Real-world success rates">
-</p>
-
-<p align="center">
-  <img src="assets/real_world_progress.png" width="84%" alt="Real-world progress rates for Fruit, Drawer, and Tube"><br>
-  <sub>Real-world progress rates (Fig. 2 in the paper).</sub>
+  <img src="assets/real_world_success.png" width="84%" alt="Real-world success and progress rates for Fruit, Drawer, and Tube">
 </p>
 
 <p align="center"><strong>Real-world rollouts</strong></p>

@@ -102,7 +102,6 @@ def load_transformer(
                 "action_dim",
             }
         }
-        # RepWAM migration intentionally supports FlexAttention only.
         attn_mode = kwargs.pop("attn_mode", "flex")
         if attn_mode != "flex":
             raise ValueError("RepWAM transformer requires attn_mode='flex'")
@@ -274,7 +273,7 @@ def load_repwam_checkpoint(
     torch_device: str | torch.device = "cpu",
     overrides: Mapping[str, Any] | None = None,
 ) -> RepWAMTransformer3DModel:
-    """Load an internal model-only checkpoint with exact key validation.
+    """Load RepWAM weights with exact key validation.
 
     Construction happens on ``meta`` so loading 5B does not allocate an extra
     randomly initialized copy. Shards are assigned one at a time on CPU and
@@ -378,10 +377,6 @@ def load_plm3b_tokenizer(model_path):
 
 _warned_aspect_keys: set = set()
 _logged_native_hw_keys: set = set()
-# issues.md #18: also warn when the camera's native (H,W) CHANGES between
-# calls (e.g., client swapped resolution mid-trajectory). Same-aspect but
-# wrong absolute geometry won't trip the aspect warning, but a per-camera
-# (H,W) consistency check catches it. Maps camera_key -> first-seen (H, W).
 _first_native_hw: dict = {}
 
 
@@ -480,9 +475,7 @@ def prepare_vae_input(
         )
         _logged_native_hw_keys.add(camera_key)
 
-    # issues.md #18: same-aspect but wrong absolute geometry won't trip the
-    # aspect check below (e.g., 448x640 vs 224x320 both have ratio 1.43).
-    # Pin the first observed (H, W) per camera and warn if it ever changes.
+    # Detect resolution changes even when the aspect ratio stays the same.
     first_hw = _first_native_hw.get(camera_key)
     if first_hw is None:
         _first_native_hw[camera_key] = (H, W)
@@ -524,7 +517,7 @@ def prepare_vae_input(
 # -----------------------------------------------------------------------------
 
 def is_repvitok_config(jc) -> bool:
-    """Substring match mirrors `load_vae` semantics in models/base/vdm_utils.py."""
+    """Check whether the configured VAE uses RepViTok."""
     vt = getattr(getattr(jc, "vdm", None), "vae_type", None) or ""
     return "repvitok" in vt.lower()
 
@@ -691,11 +684,7 @@ def unpatchify(x, patch_size):
 
 
 def build_streaming_vae(vae, config=None, *, mode=None, window_len=None):
-    """Pick a RepViTok streaming wrapper from a LingBot-VA config.
-
-    Explicit keyword arguments are useful for tests and small integrations;
-    otherwise flat ``repvitok_streaming_*`` config fields are used.
-    """
+    """Select the RepViTok streaming wrapper and window size."""
     if mode is None:
         mode = getattr(config, "repvitok_streaming_mode", "full")
     if window_len is None:

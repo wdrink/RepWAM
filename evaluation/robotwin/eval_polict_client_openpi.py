@@ -1,11 +1,13 @@
 import sys
 import os
 import subprocess
+from uuid import uuid4
 import matplotlib.pyplot as plt
 from matplotlib.backends.backend_agg import FigureCanvasAgg as FigureCanvas
 import cv2
 from pathlib import Path
 
+launch_dir = Path.cwd()
 robowin_root = Path("/path/to/your/robowin")
 if str(robowin_root) not in sys.path:
     sys.path.insert(0, str(robowin_root))
@@ -296,18 +298,30 @@ def get_embodiment_config(robot_file):
     return embodiment_args
 
 
+def reserve_result_dir(save_root, model_id, checkpoint_id, task_config, run_id, st_seed, task_name):
+    for name in (model_id, checkpoint_id, task_config, run_id, task_name):
+        if not name or name in (".", "..") or Path(name).name != name:
+            raise ValueError(f"Invalid result directory component: {name!r}")
+
+    root = launch_dir / save_root / model_id / checkpoint_id / task_config / run_id / f"stseed-{st_seed}"
+    # The first mkdir is an exclusive claim, even for simultaneous launches.
+    for kind in ("metrics", "visualization", "eval_result"):
+        path = root / kind / task_name
+        try:
+            path.mkdir(parents=True, exist_ok=False)
+        except FileExistsError as exc:
+            raise FileExistsError(f"Refusing to overwrite {path}. Choose a new RUN_ID.") from exc
+    return root
+
+
 def main(usr_args):
     current_time = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     task_name = usr_args["task_name"]
     task_config = usr_args["task_config"]
-    ckpt_setting = usr_args["ckpt_setting"]
-    save_root = usr_args["save_root"]
+    checkpoint_id = os.getenv("CHECKPOINT_ID") or str(usr_args.get("ckpt_setting") or "default")
+    run_id = os.getenv("RUN_ID") or uuid4().hex
     policy_name = usr_args["policy_name"]
-    video_guidance_scale = usr_args["video_guidance_scale"]
-    action_guidance_scale = usr_args["action_guidance_scale"]
     instruction_type = 'seen'
-    save_dir = None
-    video_save_dir = None
     video_size = None
 
     with open(f"./task_config/{task_config}.yml", "r", encoding="utf-8") as f:
@@ -315,8 +329,6 @@ def main(usr_args):
 
     args['task_name'] = task_name
     args["task_config"] = task_config
-    args["ckpt_setting"] = ckpt_setting
-    args["save_root"] = save_root
 
     embodiment_type = args.get("embodiment")
     embodiment_config_path = os.path.join(CONFIGS_PATH, "_embodiment_config.yml")
@@ -357,15 +369,24 @@ def main(usr_args):
     else:
         embodiment_name = str(embodiment_type[0]) + "+" + str(embodiment_type[1])
 
-    save_dir = Path(f"eval_result/{task_name}/{policy_name}/{task_config}/{ckpt_setting}/{current_time}")
-    save_dir.mkdir(parents=True, exist_ok=True)
+    st_seed = 10000 * (1 + usr_args["seed"])
+    model = WebsocketClientPolicy(
+        host=usr_args.get('host', '127.0.0.1'),
+        port=usr_args['port'],
+    )
+    model_id = model.get_server_metadata().get("model_id") or policy_name
+    result_dir = reserve_result_dir(
+        usr_args["save_root"], model_id, checkpoint_id, task_config, run_id, st_seed, task_name
+    )
+    args["ckpt_setting"] = f"{model_id}/{checkpoint_id}"
+    args["save_root"] = str(result_dir)
+    save_dir = result_dir / "eval_result" / task_name
+    print(f"Result directory: {result_dir}", flush=True)
 
     if args["eval_video_log"]:
-        video_save_dir = save_dir
         camera_config = get_camera_config(args["camera"]["head_camera_type"])
         video_size = str(camera_config["w"]) + "x" + str(camera_config["h"])
-        video_save_dir.mkdir(parents=True, exist_ok=True)
-        args["eval_video_save_dir"] = video_save_dir
+        args["eval_video_save_dir"] = save_dir
 
     print("============= Config =============\n")
     print("\033[95mMessy Table:\033[0m " + str(args["domain_randomization"]["cluttered_table"]))
@@ -390,17 +411,8 @@ def main(usr_args):
     usr_args["left_arm_dim"] = len(args["left_embodiment_config"]["arm_joints_name"][0])
     usr_args["right_arm_dim"] = len(args["right_embodiment_config"]["arm_joints_name"][1])
 
-    seed = usr_args["seed"]
-
-    st_seed = 10000 * (1 + seed)
     suc_nums = []
     test_num = usr_args["test_num"]
-
-
-    model = WebsocketClientPolicy(
-        host=usr_args.get('host', '127.0.0.1'),
-        port=usr_args['port'],
-    )
 
     st_seed, suc_num = eval_policy(task_name,
                                    TASK_ENV,
@@ -411,8 +423,8 @@ def main(usr_args):
                                    video_size=video_size,
                                    instruction_type=instruction_type,
                                    save_visualization=True,
-                                   video_guidance_scale=video_guidance_scale,
-                                   action_guidance_scale=action_guidance_scale)
+                                   video_guidance_scale=usr_args.get("video_guidance_scale"),
+                                   action_guidance_scale=usr_args.get("action_guidance_scale"))
     suc_nums.append(suc_num)
 
     file_path = os.path.join(save_dir, f"_result.txt")
@@ -453,8 +465,10 @@ def eval_policy(task_name,
                 video_size=None,
                 instruction_type=None,
                 save_visualization=False,
-                video_guidance_scale=5.0,
-                action_guidance_scale=5.0):
+                video_guidance_scale=None,
+                action_guidance_scale=None):
+    guidance = dict(video_guidance_scale=video_guidance_scale, action_guidance_scale=action_guidance_scale)
+    guidance = {key: value for key, value in guidance.items() if value is not None}
     print(f"\033[34mTask Name: {args['task_name']}\033[0m")
     print(f"\033[34mPolicy Name: {args['policy_name']}\033[0m")
 
@@ -563,7 +577,8 @@ def eval_policy(task_name,
                 observation = TASK_ENV.get_obs()
                 first_obs = format_obs(observation, prompt)
 
-            ret = model.infer(dict(obs=first_obs, prompt=prompt, save_visualization=save_visualization, video_guidance_scale=video_guidance_scale, action_guidance_scale=action_guidance_scale)) #(TASK_ENV, model, observation)
+            ret = model.infer(dict(obs=first_obs, prompt=prompt,
+                                   save_visualization=save_visualization, **guidance))
             action = ret['action']
             if 'video' in ret:
                 imagined_video = ret['video']
@@ -615,8 +630,7 @@ def eval_policy(task_name,
                 break
 
 
-        vis_dir = Path(args['save_root']) / f'stseed-{st_seed}' / 'visualization' / task_name
-        vis_dir.mkdir(parents=True, exist_ok=True)
+        vis_dir = Path(args['save_root']) / 'visualization' / task_name
         video_name = f"{TASK_ENV.test_num}_{prompt.replace(' ', '_')}_{succ}.mp4"
         out_img_file = vis_dir / video_name
         save_comparison_video(
@@ -643,8 +657,7 @@ def eval_policy(task_name,
 
         TASK_ENV.test_num += 1
 
-        save_dir = Path(args['save_root']) / f'stseed-{st_seed}' / 'metrics' / task_name
-        save_dir.mkdir(parents=True, exist_ok=True)
+        save_dir = Path(args['save_root']) / 'metrics' / task_name
         out_json_file = save_dir / 'res.json'
         write_json({
           "succ_num": float(TASK_ENV.suc),
@@ -662,36 +675,27 @@ def eval_policy(task_name,
 
 
 def parse_args_and_config():
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--config", type=str, required=True)
-    parser.add_argument("--overrides", nargs=argparse.REMAINDER)
-    parser.add_argument("--port", type=int, default=8000, help='remote policy socket port.')
-    parser.add_argument("--save_root", type=str, default="results/default_vis_path")
-    parser.add_argument("--video_guidance_scale", type=float, default=5.0)
-    parser.add_argument("--action_guidance_scale", type=float, default=5.0)
-    parser.add_argument("--test_num", type=int, default=100)
-    args = parser.parse_args()
+    parser = argparse.ArgumentParser(allow_abbrev=False, argument_default=argparse.SUPPRESS)
+    parser.add_argument("--config", required=True)
+    # Keep the existing launcher separator while parsing every option by type.
+    parser.add_argument("--overrides", action="store_true", help=argparse.SUPPRESS)
+    for key in ("host", "task_name", "task_config", "train_config_name", "model_name",
+                "ckpt_setting", "policy_name", "save_root"):
+        parser.add_argument(f"--{key}", type=str)
+    for key in ("port", "seed", "test_num"):
+        parser.add_argument(f"--{key}", type=int)
+    scales = ("video_guidance_scale", "action_guidance_scale")
+    for key in scales:
+        parser.add_argument(f"--{key}", type=float, default=os.getenv(key.upper(), argparse.SUPPRESS))
 
-    with open(args.config, "r", encoding="utf-8") as f:
-        config = yaml.safe_load(f)
-
-    # Parse overrides
-    def parse_override_pairs(pairs):
-        override_dict = {}
-        for i in range(0, len(pairs), 2):
-            key = pairs[i].lstrip("--")
-            value = pairs[i + 1]
-            try:
-                value = eval(value)
-            except:
-                pass
-            override_dict[key] = value
-        return override_dict
-
-    if args.overrides:
-        overrides = parse_override_pairs(args.overrides)
-        config.update(overrides)
-
+    options = vars(parser.parse_args())
+    options.pop("overrides", None)
+    with open(options.pop("config"), "r", encoding="utf-8") as f:
+        config = yaml.safe_load(f) or {}
+    config.update(options)
+    for key in scales:
+        if key in config and (not np.isfinite(config[key]) or config[key] < 0):
+            parser.error(f"{key} must be finite and non-negative")
     return config
 
 
